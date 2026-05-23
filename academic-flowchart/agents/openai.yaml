@@ -1,0 +1,6 @@
+interface:
+  display_name: "Academic Flowchart"
+  short_description: "Create styled SVG and PNG flowcharts"
+  default_prompt: "Use $academic-flowchart to turn my process description or Mermaid definition into a custom-rendered professional SVG and PNG flowchart."
+policy:
+  allow_implicit_invocation: true
