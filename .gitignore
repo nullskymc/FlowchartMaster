@@ -10,6 +10,7 @@ build/
 # IDE
 .vscode/
 .idea/
+.qoder/
 *.swp
 *.swo
 
@@ -17,5 +18,7 @@ build/
 .DS_Store
 Thumbs.db
 
-# Temporary output (generated SVG/PNG stay in examples/)
+# Temporary / generated output
 *.tmp
+examples/
+
