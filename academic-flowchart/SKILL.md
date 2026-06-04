@@ -96,17 +96,20 @@ For more theme and layout guidance, read `references/theme-guide.md` only when c
 
 ## Rendering
 
-Use the local project renderer when available. The renderer may accept a `.mmd` file as a definition input, but it should output custom SVG and PNG rather than Mermaid's default rendering:
-
-```bash
-npx tsx src/bin/cli.ts <input.mmd> -t <theme> -o <output_basename>
-```
-
-If no project renderer exists, use the bundled Python renderer:
+Use the bundled Python renderer as the default implementation. It accepts a `.mmd` file (or JSON/YAML/outline) as a definition input and outputs custom SVG and PNG rather than Mermaid's default rendering:
 
 ```bash
 python3 academic-flowchart/scripts/render_flowchart.py <input.mmd> --format mermaid --theme ieee --routing orthogonal --basename final_diagram
 ```
+
+It can also be invoked as a module:
+
+```bash
+python3 -m flowchart_renderer <input.mmd> --format mermaid --theme ieee --basename final_diagram
+# (run from academic-flowchart/scripts, or with that directory on PYTHONPATH)
+```
+
+If the host project already ships its own renderer CLI, prefer that project's renderer instead — but still emit custom SVG/PNG, never Mermaid's default output.
 
 PNG export is part of the skill. Prefer installing the bundled Python dependency:
 

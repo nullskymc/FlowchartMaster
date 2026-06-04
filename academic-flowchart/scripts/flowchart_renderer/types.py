@@ -11,7 +11,8 @@ NodeKind = Literal["terminal", "process", "decision", "database", "io", "compone
 
 @dataclass
 class RenderStyle:
-    direction: LayoutDirection = "TD"
+    # None = auto: use the direction embedded in the definition, else "TD".
+    direction: LayoutDirection | None = None
     edge_routing: EdgeRouting = "orthogonal"
     font_family: str = "Times New Roman"
     font_size: int = 14

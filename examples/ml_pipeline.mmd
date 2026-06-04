@@ -1,0 +1,12 @@
+flowchart TD
+    A((Start)) --> B[/Load Raw Dataset/]
+    B --> C[Clean & Normalize]
+    subgraph S1["Data Pipeline"]
+        C --> D[(Feature Store)]
+    end
+    D --> E{Enough Samples?}
+    E -->|Yes| F[[Train Model]]
+    E -.->|No| B
+    F --> G{Val Acc > 0.9?}
+    G -->|Yes| H((Deploy))
+    G -.->|No| F

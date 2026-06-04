@@ -12,8 +12,11 @@ def build_diagram_model(raw: Any, input_data: FlowchartInput) -> DiagramModel:
     edges: list[DiagramEdge] = []
     groups: list[DiagramGroup] = []
     style = input_data.style
-    if raw.get("direction") in {"TD", "LR"}:
-        style = replace(style, direction=raw["direction"])
+    # Precedence: explicit request (style.direction) > embedded definition > default TD.
+    chosen = style.direction if style.direction in {"TD", "LR"} else raw.get("direction")
+    chosen = chosen if chosen in {"TD", "LR"} else "TD"
+    if chosen != style.direction:
+        style = replace(style, direction=chosen)
 
     for item in raw.get("nodes", []):
         node = DiagramNode(

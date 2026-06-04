@@ -36,7 +36,8 @@ THEMES: dict[str, dict[str, str]] = {
         "decision_fill": "#ffffff",
         "group_fill": "#ffffff",
         "accent": "#000000",
-        "component_fill": "#fafafa",
+        "component_fill": "url(#hatch)",
+        "database_fill": "url(#hatch)",
         "io_fill": "#ffffff",
     },
     "springer": {

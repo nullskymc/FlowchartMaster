@@ -136,7 +136,7 @@ Options:
   --text TEXT        Inline definition text (instead of file)
   --format FORMAT    natural | mermaid | json | yaml | outline (default: outline)
   --theme THEME      ieee | acm | nature | monochrome | springer (default: ieee)
-  --direction DIR    TD | LR (default: TD)
+  --direction DIR    TD | LR (overrides direction in the definition; default: auto, else TD)
   --routing ROUTE    straight | orthogonal | curved (default: orthogonal)
   --font FONT        Font family (default: Times New Roman)
   --basename NAME    Output filename prefix (default: flowchart)

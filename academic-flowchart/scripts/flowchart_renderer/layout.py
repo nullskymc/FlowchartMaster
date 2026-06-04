@@ -17,8 +17,9 @@ from .types import (
 
 def compute_layout(model: DiagramModel) -> LayoutModel:
     """计算节点坐标和尺寸；可替换为更强的图布局模块。"""
-    levels = assign_levels(model)
-    lanes = assign_lanes(model, levels)
+    back_edges = find_back_edges(model)
+    levels = assign_levels(model, back_edges)
+    lanes = assign_lanes(model, levels, back_edges)
     positioned: list[PositionedNode] = []
     horizontal = model.style.direction == "LR"
     x_gap = 260
@@ -35,6 +36,14 @@ def compute_layout(model: DiagramModel) -> LayoutModel:
             x = margin_x + (level * x_gap if horizontal else lane * x_gap)
             y = margin_y + (row * y_gap if horizontal else level * y_gap)
             positioned.append(PositionedNode(**node.__dict__, x=x, y=y, width=width, height=height))
+
+    # Shift all nodes right if any extend past the left margin
+    if not horizontal:
+        min_x = min(n.x for n in positioned)
+        if min_x < margin_x:
+            shift = margin_x - min_x
+            for n in positioned:
+                n.x += shift
 
     export = replace(
         model.export,
@@ -63,53 +72,141 @@ def route_edges(layout: LayoutModel) -> LayoutModel:
     return replace(layout, edges=routed_edges)
 
 
-def assign_levels(model: DiagramModel) -> dict[int, list[str]]:
-    incoming = {node.id: 0 for node in model.nodes}
+def find_back_edges(model: DiagramModel) -> set[tuple[str, str]]:
+    """Iterative DFS (explicit stack) cycle detection.
+
+    Returns the set of back edges (edges that close a cycle). Iterative to avoid
+    Python's recursion limit on long chains (e.g. 1000+ node linear pipelines).
+    """
+    adj: dict[str, list[str]] = {node.id: [] for node in model.nodes}
+    for edge in model.edges:
+        adj.setdefault(edge.from_id, []).append(edge.to_id)
+
+    WHITE, GRAY, BLACK = 0, 1, 2
+    color: dict[str, int] = {node.id: WHITE for node in model.nodes}
+    back_edges: set[tuple[str, str]] = set()
+
+    for node in model.nodes:
+        if color[node.id] != WHITE:
+            continue
+        color[node.id] = GRAY
+        stack: list[tuple[str, object]] = [(node.id, iter(adj.get(node.id, [])))]
+        while stack:
+            current, children = stack[-1]
+            for child_id in children:  # iterator state is preserved across resumes
+                shade = color.get(child_id, WHITE)
+                if shade == GRAY:
+                    back_edges.add((current, child_id))
+                elif shade == WHITE:
+                    color[child_id] = GRAY
+                    stack.append((child_id, iter(adj.get(child_id, []))))
+                    break
+            else:
+                color[current] = BLACK
+                stack.pop()
+    return back_edges
+
+
+def assign_levels(model: DiagramModel, back_edges: set[tuple[str, str]]) -> dict[int, list[str]]:
+    """Longest-path level assignment. Back edges are excluded so cycles don't
+    collapse the whole graph into level 0.
+    """
+    # Topological sort ignoring back edges
+    incoming: dict[str, int] = {node.id: 0 for node in model.nodes}
     outgoing: dict[str, list[str]] = {node.id: [] for node in model.nodes}
     for edge in model.edges:
-        incoming[edge.to_id] = incoming.get(edge.to_id, 0) + 1
-        outgoing.setdefault(edge.from_id, []).append(edge.to_id)
-    roots = [node_id for node_id, count in incoming.items() if count == 0] or [model.nodes[0].id]
-    remaining_incoming = dict(incoming)
-    level_by_id: dict[str, int] = {node_id: 0 for node_id in roots}
+        if (edge.from_id, edge.to_id) not in back_edges:
+            incoming[edge.to_id] = incoming.get(edge.to_id, 0) + 1
+            outgoing[edge.from_id].append(edge.to_id)
+
+    roots = [nid for nid, count in incoming.items() if count == 0]
+    if not roots:
+        roots = [model.nodes[0].id]
+
+    remaining = dict(incoming)
+    level_by_id: dict[str, int] = {nid: 0 for nid in roots}
     queue = list(roots)
     while queue:
         node_id = queue.pop(0)
         for child_id in outgoing.get(node_id, []):
             level_by_id[child_id] = max(level_by_id.get(child_id, 0), level_by_id[node_id] + 1)
-            remaining_incoming[child_id] -= 1
-            if remaining_incoming[child_id] == 0:
+            remaining[child_id] -= 1
+            if remaining[child_id] == 0:
                 queue.append(child_id)
+
     for node in model.nodes:
         level_by_id.setdefault(node.id, 0)
+
     levels: dict[int, list[str]] = {}
     for node in model.nodes:
         levels.setdefault(level_by_id[node.id], []).append(node.id)
     return dict(sorted(levels.items()))
 
 
-def assign_lanes(model: DiagramModel, levels: dict[int, list[str]]) -> dict[str, int]:
-    """给 TD 布局分配横向泳道，避免决策分支全部挤在同一竖线。"""
-    parents: dict[str, list[DiagramEdge]] = {node.id: [] for node in model.nodes}
-    children: dict[str, list[DiagramEdge]] = {node.id: [] for node in model.nodes}
+def assign_lanes(model: DiagramModel, levels: dict[int, list[str]], back_edges: set[tuple[str, str]]) -> dict[str, int]:
+    """Spread same-level nodes horizontally with sibling fan-out and collision
+    resolution so nodes at the same level never overlap. Back edges are ignored
+    so a loop's far endpoint doesn't pull a node off its ideal lane.
+    """
+    parents: dict[str, list[DiagramEdge]] = {}
+    children: dict[str, list[DiagramEdge]] = {}
+    for node in model.nodes:
+        parents[node.id] = []
+        children[node.id] = []
     for edge in model.edges:
+        if (edge.from_id, edge.to_id) in back_edges:
+            continue
         parents.setdefault(edge.to_id, []).append(edge)
         children.setdefault(edge.from_id, []).append(edge)
 
     lanes: dict[str, int] = {}
-    for _, node_ids in levels.items():
+    used_lanes: dict[int, set[int]] = {}  # level_idx -> set of used lane numbers
+
+    for level_idx, node_ids in levels.items():
+        used_lanes[level_idx] = set()
+
+        # First pass: compute desired lane for each node
+        desired: dict[str, int] = {}
         for node_id in node_ids:
             incoming = parents.get(node_id, [])
-            if not incoming:
-                lanes[node_id] = 0
+            if incoming:
+                parent_lanes = [lanes.get(e.from_id, 0) for e in incoming]
+                desired[node_id] = round(sum(parent_lanes) / len(parent_lanes))
+            else:
+                desired[node_id] = 0
+
+        # Sibling spread: if multiple children share the SAME single parent,
+        # offset them around the parent's lane
+        for node_id in node_ids:
+            incoming = parents.get(node_id, [])
+            if len(incoming) != 1:
                 continue
-            parent_lanes = [lanes.get(edge.from_id, 0) for edge in incoming]
-            lanes[node_id] = round(sum(parent_lanes) / len(parent_lanes))
-            siblings = children.get(incoming[0].from_id, [])
-            if len(siblings) > 1 and len(incoming) == 1:
-                index = next((i for i, edge in enumerate(siblings) if edge.to_id == node_id), 0)
-                offset = index - (len(siblings) - 1) / 2
-                lanes[node_id] = lanes.get(incoming[0].from_id, 0) + round(offset * 2)
+            parent_id = incoming[0].from_id
+            siblings = children.get(parent_id, [])
+            same_level_siblings = [e.to_id for e in siblings if e.to_id in node_ids]
+            if len(same_level_siblings) <= 1:
+                continue
+            idx = same_level_siblings.index(node_id)
+            offset = idx - (len(same_level_siblings) - 1) / 2
+            desired[node_id] = lanes.get(parent_id, 0) + round(offset)
+
+        # Second pass: assign lanes resolving collisions
+        for node_id in node_ids:
+            target = desired[node_id]
+            # Find nearest free lane at this level
+            offset = 0
+            while True:
+                for sign in ([0] if offset == 0 else [offset, -offset]):
+                    candidate = target + sign
+                    if candidate not in used_lanes[level_idx]:
+                        lanes[node_id] = candidate
+                        used_lanes[level_idx].add(candidate)
+                        break
+                else:
+                    offset += 1
+                    continue
+                break
+
     return lanes
 
 

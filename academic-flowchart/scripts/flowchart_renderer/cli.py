@@ -23,7 +23,7 @@ def main() -> None:
     parser.add_argument("--text", help="Inline natural-language or definition text.")
     parser.add_argument("--format", choices=["natural", "mermaid", "json", "yaml", "outline"], default="outline")
     parser.add_argument("--theme", choices=sorted(THEMES), default="ieee")
-    parser.add_argument("--direction", choices=["TD", "LR"], default="TD")
+    parser.add_argument("--direction", choices=["TD", "LR"], default=None, help="Layout direction. Overrides any direction in the definition. Default: auto-detect, else TD.")
     parser.add_argument("--routing", choices=["straight", "orthogonal", "curved"], default="orthogonal")
     parser.add_argument("--font", default="Times New Roman")
     parser.add_argument("--basename", default="flowchart")

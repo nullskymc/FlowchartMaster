@@ -14,9 +14,7 @@ def parse_definition(input_data: FlowchartInput) -> Any:
     if input_data.format == "mermaid":
         return parse_mermaid_definition(input_data.source)
     if input_data.format == "yaml":
-        raise ValueError(
-            "YAML format requires PyYAML. Install with: pip install pyyaml"
-        )
+        return parse_yaml_definition(input_data.source)
     # "natural" format relies on the calling agent to pre-convert NL into structured
     # definitions (JSON or outline) before reaching the parser.  Falling through to
     # outline is intentional for plain bullet lists that happen to be tagged "natural".
@@ -33,7 +31,12 @@ def parse_mermaid_definition(source: str) -> dict[str, Any]:
         line = raw_line.strip().rstrip(";")
         if not line or line.startswith("%%"):
             continue
-        header = re.match(r"^(flowchart|graph)\s+(TD|LR|BT|RL)$", line)
+        # Skip Mermaid styling directives and subgraph delimiters
+        if line.startswith(("classDef ", "class ", "style ", "linkStyle ")):
+            continue
+        if line in ("end",) or line.startswith(("subgraph ", "direction ")):
+            continue
+        header = re.match(r"^(flowchart|graph)\s+(TD|LR|BT|RL|TB)$", line)
         if header:
             direction = "LR" if header.group(2) in {"LR", "RL"} else "TD"
             continue
@@ -56,7 +59,65 @@ def parse_mermaid_definition(source: str) -> dict[str, Any]:
         edges.append(edge_data)
         edge_index += 1
 
-    return {"nodes": list(nodes.values()), "edges": edges, "groups": [], "direction": direction}
+    groups = _extract_mermaid_subgraphs(source)
+    return {"nodes": list(nodes.values()), "edges": edges, "groups": groups, "direction": direction}
+
+
+def _parse_subgraph_header(line: str) -> tuple[str, str]:
+    """Parse `subgraph ID["Title"]`, `subgraph ID[Title]`, or bare `subgraph Title`."""
+    bracketed = re.match(r"subgraph\s+(\w+)\s*\[(.*)\]\s*$", line)
+    if bracketed:
+        sid = bracketed.group(1)
+        label = bracketed.group(2).strip().strip('"').strip() or sid
+        return sid, label
+    bare = re.match(r"subgraph\s+(.+?)\s*$", line)
+    raw = bare.group(1).strip().strip('"') if bare else ""
+    sid = re.sub(r"\W+", "_", raw).strip("_") or "sg"
+    return sid, (raw or sid)
+
+
+def _line_node_ids(line: str) -> list[str]:
+    """All node IDs referenced on a Mermaid line (both endpoints of an edge)."""
+    if line.startswith("direction "):
+        return []
+    edge = _parse_mermaid_edge(line)
+    if edge is not None:
+        return [edge["from"][0], edge["to"][0]]
+    return [parse_mermaid_endpoint(line)[0]]
+
+
+def _extract_mermaid_subgraphs(source: str) -> list[dict[str, Any]]:
+    """Pre-scan Mermaid source for nested subgraph … end blocks.
+
+    Uses a stack so nested subgraphs are preserved, and collects every node ID
+    on each member line (including both endpoints of inline edges). A member of
+    an inner subgraph is also counted in every enclosing subgraph so outer
+    bounding boxes contain inner nodes.
+    """
+    groups: list[dict[str, Any]] = []
+    stack: list[dict[str, Any]] = []
+    skip = ("classDef ", "class ", "style ", "linkStyle ")
+
+    for raw_line in source.splitlines():
+        line = raw_line.strip().rstrip(";")
+        if line.startswith("subgraph "):
+            sid, label = _parse_subgraph_header(line)
+            stack.append({"id": sid, "label": label, "node_ids": []})
+            continue
+        if line == "end":
+            if stack:
+                group = stack.pop()
+                if group["node_ids"]:
+                    groups.insert(0, group)  # outer first so it draws behind inner
+            continue
+        if not stack or not line or line.startswith(skip):
+            continue
+        for node_id in _line_node_ids(line):
+            for frame in stack:  # add to this and all enclosing subgraphs
+                if node_id not in frame["node_ids"]:
+                    frame["node_ids"].append(node_id)
+
+    return groups
 
 
 def _parse_mermaid_edge(line: str) -> dict[str, Any] | None:
@@ -105,6 +166,19 @@ def _parse_mermaid_edge(line: str) -> dict[str, Any] | None:
     return None
 
 
+def parse_yaml_definition(source: str) -> dict[str, Any]:
+    try:
+        import yaml  # type: ignore
+    except ModuleNotFoundError as exc:  # pragma: no cover - depends on env
+        raise ValueError("YAML format requires PyYAML. Install with: pip install pyyaml") from exc
+    data = yaml.safe_load(source)
+    if not isinstance(data, dict):
+        raise ValueError("YAML definition must be a mapping with nodes/edges keys.")
+    if "nodes" not in data and "edges" not in data:
+        raise ValueError("YAML definition must contain at least a 'nodes' or 'edges' key.")
+    return data
+
+
 def parse_outline_definition(source: str) -> dict[str, Any]:
     labels = [line.strip("-*0123456789. \t") for line in source.splitlines() if line.strip()]
     nodes = [{"id": f"n{index}", "label": label, "kind": "process"} for index, label in enumerate(labels, start=1)]
@@ -130,12 +204,19 @@ def parse_mermaid_endpoint(endpoint: str) -> tuple[str, str, NodeKind]:
     shape = match.group(2).strip()
     label = node_id
     kind: NodeKind = "process"
+    # Order matters: multi-delimiter shapes must be tested before single ones
+    # (e.g. ((x)) before (x), [[x]] / [/x/] before [x]).
     patterns: list[tuple[str, NodeKind]] = [
-        (r"^\{\s*(.*?)\s*\}$", "decision"),
-        (r"^\[\(\s*(.*?)\s*\)\]$", "database"),
-        (r"^\(\[\s*(.*?)\s*\]\)$", "terminal"),
-        (r"^\[\s*(.*?)\s*\]$", "process"),
-        (r"^\(\s*(.*?)\s*\)$", "terminal"),
+        (r"^\{\s*(.*?)\s*\}$", "decision"),        # {x}  decision
+        (r"^\(\(\s*(.*?)\s*\)\)$", "terminal"),    # ((x)) circle
+        (r"^\(\[\s*(.*?)\s*\]\)$", "terminal"),    # ([x]) stadium
+        (r"^\[\(\s*(.*?)\s*\)\]$", "database"),    # [(x)] cylinder
+        (r"^\[\[\s*(.*?)\s*\]\]$", "component"),   # [[x]] subroutine
+        (r"^\[/\s*(.*?)\s*/\]$", "io"),            # [/x/] parallelogram
+        (r"^\[\\\s*(.*?)\s*\\\]$", "io"),          # [\x\] parallelogram
+        (r"^>\s*(.*?)\s*\]$", "process"),          # >x]  asymmetric flag
+        (r"^\[\s*(.*?)\s*\]$", "process"),         # [x]  rectangle
+        (r"^\(\s*(.*?)\s*\)$", "terminal"),        # (x)  rounded
     ]
     for pattern, node_kind in patterns:
         shape_match = re.match(pattern, shape)
@@ -143,4 +224,5 @@ def parse_mermaid_endpoint(endpoint: str) -> tuple[str, str, NodeKind]:
             label = shape_match.group(1) or node_id
             kind = node_kind
             break
-    return node_id, label.replace("<br>", "\n"), kind
+    label = re.sub(r"<br\s*/?>", "\n", label)
+    return node_id, label, kind
